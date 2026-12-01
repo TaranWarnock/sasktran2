@@ -14,8 +14,8 @@ the recent decade represents the current aerosol climate, and MERRA-2 goes
 back to 1980 if a longer period is needed. Data are read from GES DISC,
 downloading each day's granules to temporary storage and deleting them after processing (see "Daily staging" below). Configure
 Earthdata Login credentials in the user's netrc. To use existing
-granules instead, pass `--data-root` with `M2I1NXASM`, `M2I3NVAER`, and
-`M2I3NVASM` subdirectories. Pass `--start-year` and `--end-year` to pin the
+granules instead, pass `--data-root` with `M2I1NXASM`, `M2I3NVAER`,
+`M2I3NVASM` and `M2T1NXRAD` subdirectories. Pass `--start-year` and `--end-year` to pin the
 analysis period. Local builds fail on the first missing product day so that
 partial coverage is never mistaken for a climatology.
 
@@ -102,13 +102,13 @@ scratch location rather than `$SLURM_TMPDIR`.
 ### Daily staging
 
 By default (`--stage-daily`, or `STAGE_DAILY=1` in the Slurm job), the builder
-downloads each day's three granules to a temporary directory on the compute
+downloads each day's four granules to a temporary directory on the compute
 node (under `$SLURM_TMPDIR` when available), processes them locally, and
 removes them after processing. While a day is processed, the next day's
 granules download in the background, so downloads overlap with processing.
 Checkpoint source identities remain tied to the remote granules, so resume
 validation works after temporary files are deleted. Staging downloads each
-full granule (about 6.6 GB per day for the three products) and each worker
+full granule (about 6.8 GB per day for the four products) and each worker
 holds up to two days at once, so four workers need about 55 GB of
 `$SLURM_TMPDIR`. Check available capacity before submitting.
 
@@ -125,15 +125,16 @@ Use the same `OUTPUT_DIR` and build settings when resuming. `STAGE_DAILY` only
 changes how remote input files are read; it does not change the climatology or
 checkpoint identity.
 
-After sampling, each month reads its selected columns (up to 60: three bands,
-five aerosol types, four loadings). Staging applies here too: each day holding
-a selected column is downloaded whole while the previous one is read, and
-removed afterwards. Each selected column is read once, even when several cases
-chose it, and each day is downloaded once. Range reads are much slower for
-this pass: a column needs about 1,500 small requests (one per variable and
-model level), which took about 4 minutes per column on DRAC, while staging a
-day took about 2 minutes. Staging adds up to about 6.6 GB of downloads per
-selected day (at most 240 days, about 1.6 TB, for a multi-year build).
+After sampling, each month reads its selected columns (up to 240: three
+bands, four column subsets, five aerosol types, four loadings). Staging
+applies here too: each day holding a selected column is downloaded whole while
+the previous one is read, and removed afterwards. Each selected column is read
+once, even when several cases chose it, and each day is downloaded once. Range
+reads are much slower for this pass: a column needs about 1,500 small requests
+(one per variable and model level), which took about 4 minutes per column on
+DRAC, while staging a day took about 2 minutes. Staging adds up to about
+6.8 GB of downloads per selected day; a multi-year build can select up to 960
+days, about 6.5 TB, though selections share days, so fewer are downloaded.
 
 Set `START_YEAR` and
 `END_YEAR` to change the period, and set
@@ -193,6 +194,39 @@ that type and its median mix of the type's species: the size bins for dust and
 sea salt, the hydrophilic and hydrophobic parts for black and organic carbon.
 Sulfate has one species, so only its shape counts.
 
+## Column subsets
+
+Every case is selected four times, from four sets of columns:
+
+| Subset | Columns | Source field |
+|---|---|---|
+| `all` | every valid column (the selection used before subsets) | none |
+| `land` | MERRA2 `LWI` rounds to 1 | M2I3NVAER `LWI` |
+| `ocean` | MERRA2 `LWI` rounds to 0 (water, including large lakes; sea ice excluded) | M2I3NVAER `LWI` |
+| `clear_sky` | total cloud fraction below 0.2 | M2T1NXRAD `CLDTOT` |
+
+Each subset has its own area-weighted reservoir (`--reservoir-size` each) and
+its own percentile windows. `all` keeps the random stream used before subsets,
+so its selections match a pre-subset build with the same inputs and seed.
+Subsets are separate families, not combined: clear-sky land in the southern
+band would have too few columns.
+
+Clear sky uses the mean of the two hourly `CLDTOT` means 30 minutes either side
+of each 3-hourly time; at 00:00 only the 00:30 mean is in the day's granule.
+The M2I3NVAER `LWI` flag is regridded, so it is fractional along coasts and ice
+edges (land itself is 1.00005), and each column takes the nearest class.
+Sea ice (`LWI` rounds to 2) belongs to neither `land` nor `ocean`; it is rare in
+the three bands (about 0.7% of the northern band in January, none elsewhere).
+
+Subsets cost more to build:
+
+- M2T1NXRAD adds about 0.22 GB per day (about 3%) to the download.
+- The selected-column pass reads up to four times as many columns.
+- Each month worker holds 12 reservoirs instead of 3, about 1 GB at the
+  default size, and checkpoints are about four times larger.
+
+## Catalogue profiles
+
 The selected columns are mapped to the catalogue grid conservatively over
 their whole height: each layer's AOD is spread over its height range, binned
 into cells around the grid points, and AOD below the surface is folded into
@@ -207,13 +241,13 @@ tropospheric profiles, on the 0-20 km part of the grid. `candidate_count` is the
 estimated number of valid columns in the loading window, scaled from the
 sampled reservoir to all valid columns.
 
-Each case (scenario, aerosol type, month) holds only its type's species. It
+Each case (scenario, aerosol type, subset, month) holds only its type's species. It
 stores spectral extinction, `species_extinction_550nm_per_m` (550 nm
 extinction per MERRA2 species bin, mapped with the same conservative scheme,
 so the species sum to the total; zero for other types' species) and
 `relative_humidity` on the grid, clipped to 0-0.99 as in the optical tables.
 Together with the MERRA2 optical tables these give each case's single
-scattering albedo and phase function. The catalogue schema is version 3. The
+scattering albedo and phase function. The catalogue schema is version 4. The
 wavelength grid is the union of the five tables' wavelengths within their
 shared range, rounded to 0.01 nm so float32 copies of one wavelength merge.
 

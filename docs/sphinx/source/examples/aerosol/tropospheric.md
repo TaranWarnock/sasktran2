@@ -98,7 +98,7 @@ import matplotlib.pyplot as plt
 import sasktran2 as sk
 
 aerosol = sk.climatology.tropospheric_aerosol
-aerosol.scenarios(month=7, aerosol_type="dust")[
+aerosol.scenarios(month=7, aerosol_type="dust", subset="all")[
     [
         "latitude_band",
         "loading",
@@ -108,6 +108,42 @@ aerosol.scenarios(month=7, aerosol_type="dust")[
     ]
 ]
 ```
+
+## Choose a column subset
+
+By default each case is chosen from every column in its latitude band. Pass
+`subset` to choose from a narrower set of columns instead. Each subset has its
+own percentiles, so `"ocean"` typical sea salt is typical of the ocean, not of
+the whole band:
+
+| `subset` | Columns | Matters most for |
+| --- | --- | --- |
+| `"all"` (default) | every column | |
+| `"land"` | land | sea salt, dust |
+| `"ocean"` | open water (including large lakes) | sea salt, dust |
+| `"clear_sky"` | total cloud fraction below 0.2 | sulfate, organic carbon, sea salt |
+
+- **Over land or sea:** at the same percentile, sea salt over land is a weak,
+  lifted residue, a third of the ocean optical depth or less. High dust loadings
+  over land are surface-based source regions; over the ocean they are lifted
+  plumes. Match the subset to your scene.
+- **Clear sky:** sulfate, organic carbon and sea salt carry about two-thirds of
+  the optical depth of cloudy columns at the same percentile, because the air is
+  drier, and smoke layers lifted with frontal cloud are absent. Use it for
+  clear-scene retrievals.
+
+```python
+atmosphere["sea_salt"] = sk.climatology.tropospheric_aerosol.constituent(
+    "sh_midlat_typical",
+    aerosol_type="sea_salt",
+    subset="ocean",
+    month=7,
+    ground_altitude_m=0.0,
+)
+```
+
+Subsets are not combined: there is no clear-sky land subset, because the
+southern band has too few such columns.
 
 ## Compare the profiles
 
