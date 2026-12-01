@@ -2268,6 +2268,58 @@ def test_reservoir_column_mask_restricts_candidates():
         )
 
 
+def test_shared_band_columns_match_separate_adds(monkeypatch):
+    rng = np.random.default_rng(11)
+    nlat, nlon = 3, 300
+    shape = (2, nlat, nlon)
+    species_extinction = rng.uniform(0, 1e-6, (len(build._COMPONENTS), *shape))
+    height = np.broadcast_to(np.array([1000.0, 3000.0])[:, None, None], shape)
+    pressure = np.broadcast_to(np.array([90000.0, 30000.0])[:, None, None], shape)
+    layer = np.broadcast_to(np.array([1000.0, 1000.0])[:, None, None], shape)
+    inputs = (
+        species_extinction,
+        height,
+        pressure,
+        layer,
+        rng.uniform(40000.0, 70000.0, (nlat, nlon)),
+        rng.uniform(0.0, 500.0, (nlat, nlon)),
+        np.array([40.0, 45.0, 50.0]),
+        np.arange(nlon, dtype=float),
+        np.datetime64("2026-01-01T00:00"),
+        0,
+        np.array([150, 160, 170]),
+    )
+    masks = [None, rng.random((nlat, nlon)) < 0.5, rng.random((nlat, nlon)) < 0.2]
+    separate = [
+        build._WeightedReservoir(1000, np.random.default_rng(i)) for i in range(3)
+    ]
+    for reservoir, mask in zip(separate, masks, strict=True):
+        reservoir.add(*inputs, column_mask=mask)
+
+    calls = []
+    profile = build._conservative_grid_profile
+
+    def counting_profile(*args, **kwargs):
+        calls.append(1)
+        return profile(*args, **kwargs)
+
+    monkeypatch.setattr(build, "_conservative_grid_profile", counting_profile)
+    shared = [
+        build._WeightedReservoir(1000, np.random.default_rng(i)) for i in range(3)
+    ]
+    columns = build._BandColumns(*inputs)
+    for reservoir, mask in zip(shared, masks, strict=True):
+        reservoir.offer(columns, column_mask=mask)
+
+    for a, b in zip(separate, shared, strict=True):
+        assert a.valid_candidates == b.valid_candidates
+        assert_array_equal(a.keys, b.keys)
+        for field in build._RESERVOIR_ARRAY_FIELDS:
+            assert_array_equal(getattr(a, field), getattr(b, field))
+    # Each column is mapped to the grid once, however many reservoirs take it.
+    assert len(calls) == shared[0].aod.size  # the unmasked reservoir took them all
+
+
 def test_subset_masks_classify_surface_and_cloud():
     lwi = np.array([[0.0, 1.0, 2.0, 1.0]])
     cloud = np.array([[0.1, 0.5, 0.0, 0.19999]])

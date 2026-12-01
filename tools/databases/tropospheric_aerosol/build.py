@@ -1385,6 +1385,105 @@ def _conservative_grid_profile(
     return (cell_aod / weights[:, None]).reshape(len(grid), *extinction.shape[1:])
 
 
+class _BandColumns:
+    """One latitude band's columns at one timestamp, prepared for the reservoirs.
+
+    The band-wide work (tropospheric fractions, level weights, column AOD and
+    validity) is done once however many subset reservoirs the columns are
+    offered to, and each column's selection profiles are mapped to the grid
+    once even when several reservoirs accept it. The cached profiles are the
+    same values each reservoir would compute, so results are unchanged.
+    """
+
+    def __init__(
+        self,
+        species_extinction: np.ndarray,
+        height_m: np.ndarray,
+        pressure_pa: np.ndarray,
+        layer_thickness_m: np.ndarray,
+        tropopause_pressure_pa: np.ndarray,
+        surface_altitude_m: np.ndarray,
+        latitude: np.ndarray,
+        longitude: np.ndarray,
+        time: np.datetime64,
+        time_index: int,
+        latitude_indices: np.ndarray,
+    ):
+        if species_extinction.ndim != 4 or species_extinction.shape[0] != len(
+            _COMPONENTS
+        ):
+            msg = (
+                "species_extinction must have a leading axis of "
+                f"{len(_COMPONENTS)} species before (level, lat, lon)"
+            )
+            raise ValueError(msg)
+        extinction = species_extinction.sum(axis=0)
+        tropospheric_fraction, tropopause_altitude = _tropospheric_fraction(
+            height_m, pressure_pa, tropopause_pressure_pa, surface_altitude_m
+        )
+        in_troposphere = tropospheric_fraction > 0
+        valid_levels = (
+            np.isfinite(extinction)
+            & np.isfinite(height_m)
+            & np.isfinite(pressure_pa)
+            & np.isfinite(layer_thickness_m)
+        )
+        valid_columns = (
+            np.isfinite(tropopause_pressure_pa)
+            & (tropopause_pressure_pa > 0)
+            & np.isfinite(surface_altitude_m)
+            & np.isfinite(tropopause_altitude)
+            & np.all(~in_troposphere | valid_levels, axis=0)
+        )
+        # Each level's contribution to tropospheric AOD per unit extinction.
+        level_weight = np.where(
+            in_troposphere & valid_levels,
+            layer_thickness_m * tropospheric_fraction,
+            0.0,
+        )
+        column_aod = np.sum(
+            np.where(level_weight > 0, extinction * level_weight, 0.0), axis=0
+        )
+        valid_columns &= np.isfinite(column_aod) & (column_aod > 0)
+        self.species_extinction = species_extinction
+        self.height_m = height_m
+        self.layer_thickness_m = layer_thickness_m
+        self.surface_altitude_m = surface_altitude_m
+        self.latitude = latitude
+        self.longitude = longitude
+        self.time = time
+        self.time_index = time_index
+        self.latitude_indices = latitude_indices
+        self.tropospheric_fraction = tropospheric_fraction
+        self.tropopause_altitude = tropopause_altitude
+        self.level_weight = level_weight
+        self.column_aod = column_aod
+        self.valid_columns = valid_columns
+        self._type_profiles: dict[int, np.ndarray] = {}
+
+    def type_profile(self, flat_index: int, column_types: np.ndarray) -> np.ndarray:
+        """Per-type selection profiles (types, altitude) of one valid column.
+
+        ``column_types`` is the column's (types, level) extinction; the result
+        is cached by ``flat_index`` (latitude * n_longitude + longitude).
+        """
+        profile = self._type_profiles.get(flat_index)
+        if profile is None:
+            ilat, ilon = divmod(flat_index, len(self.longitude))
+            # valid_columns guarantees finite, monotonic heights and pressures.
+            profile = _conservative_grid_profile(
+                column_types.T,
+                self.height_m[:, ilat, ilon],
+                self.layer_thickness_m[:, ilat, ilon],
+                self.tropospheric_fraction[:, ilat, ilon],
+                self.surface_altitude_m[ilat, ilon],
+                self.tropopause_altitude[ilat, ilon],
+                _SELECTION_ALTITUDES_M,
+            ).T
+            self._type_profiles[flat_index] = profile
+        return profile
+
+
 class _WeightedReservoir:
     """Area-weighted sample of one latitude band's valid columns in one month.
 
@@ -1448,44 +1547,38 @@ class _WeightedReservoir:
         A column is valid when its total tropospheric AOD is positive; each
         accepted column keeps its per-species AOD and per-type tropospheric
         profiles on the catalogue grid. ``column_mask`` (latitude, longitude),
-        if given, limits candidates to its True columns.
+        if given, limits candidates to its True columns. To offer the same
+        columns to several reservoirs, build _BandColumns once and call offer.
         """
-        if species_extinction.ndim != 4 or species_extinction.shape[0] != len(
-            _COMPONENTS
-        ):
-            msg = (
-                "species_extinction must have a leading axis of "
-                f"{len(_COMPONENTS)} species before (level, lat, lon)"
-            )
-            raise ValueError(msg)
-        extinction = species_extinction.sum(axis=0)
-        tropospheric_fraction, tropopause_altitude = _tropospheric_fraction(
-            height_m, pressure_pa, tropopause_pressure_pa, surface_altitude_m
+        self.offer(
+            _BandColumns(
+                species_extinction,
+                height_m,
+                pressure_pa,
+                layer_thickness_m,
+                tropopause_pressure_pa,
+                surface_altitude_m,
+                latitude,
+                longitude,
+                time,
+                time_index,
+                latitude_indices,
+            ),
+            column_mask,
         )
-        in_troposphere = tropospheric_fraction > 0
-        valid_levels = (
-            np.isfinite(extinction)
-            & np.isfinite(height_m)
-            & np.isfinite(pressure_pa)
-            & np.isfinite(layer_thickness_m)
-        )
-        valid_columns = (
-            np.isfinite(tropopause_pressure_pa)
-            & (tropopause_pressure_pa > 0)
-            & np.isfinite(surface_altitude_m)
-            & np.isfinite(tropopause_altitude)
-            & np.all(~in_troposphere | valid_levels, axis=0)
-        )
-        # Each level's contribution to tropospheric AOD per unit extinction.
-        level_weight = np.where(
-            in_troposphere & valid_levels,
-            layer_thickness_m * tropospheric_fraction,
-            0.0,
-        )
-        column_aod = np.sum(
-            np.where(level_weight > 0, extinction * level_weight, 0.0), axis=0
-        )
-        valid_columns &= np.isfinite(column_aod) & (column_aod > 0)
+
+    def offer(
+        self, columns: _BandColumns, column_mask: np.ndarray | None = None
+    ) -> None:
+        """Offer prepared columns to the reservoir; see add."""
+        species_extinction = columns.species_extinction
+        level_weight = columns.level_weight
+        column_aod = columns.column_aod
+        tropopause_altitude = columns.tropopause_altitude
+        surface_altitude_m = columns.surface_altitude_m
+        latitude = columns.latitude
+        longitude = columns.longitude
+        valid_columns = columns.valid_columns.copy()
         if column_mask is not None:
             if column_mask.shape != valid_columns.shape:
                 msg = (
@@ -1543,17 +1636,10 @@ class _WeightedReservoir:
         for index, (ilat, ilon) in enumerate(
             zip(accepted_lat_index, accepted_lon_index, strict=True)
         ):
-            # valid_columns guarantees finite, monotonic heights and pressures.
             new_tropopause_altitude[index] = tropopause_altitude[ilat, ilon]
-            new_type_profiles[index] = _conservative_grid_profile(
-                column_types[:, :, index].T,
-                height_m[:, ilat, ilon],
-                layer_thickness_m[:, ilat, ilon],
-                tropospheric_fraction[:, ilat, ilon],
-                surface_altitude_m[ilat, ilon],
-                new_tropopause_altitude[index],
-                _SELECTION_ALTITUDES_M,
-            ).T
+            new_type_profiles[index] = columns.type_profile(
+                int(accepted_flat[index]), column_types[:, :, index]
+            )
 
         keep = (
             np.isfinite(new_type_profiles).all(axis=(1, 2))
@@ -1570,9 +1656,11 @@ class _WeightedReservoir:
             "type_profiles": new_type_profiles[keep].astype(np.float32),
             "latitude": latitude[accepted_lat_index],
             "longitude": longitude[accepted_lon_index],
-            "time": np.full(len(new_keys), time, dtype="datetime64[ns]"),
-            "time_index": np.full(len(new_keys), time_index, dtype=np.int16),
-            "latitude_index": latitude_indices[accepted_lat_index].astype(np.int16),
+            "time": np.full(len(new_keys), columns.time, dtype="datetime64[ns]"),
+            "time_index": np.full(len(new_keys), columns.time_index, dtype=np.int16),
+            "latitude_index": columns.latitude_indices[accepted_lat_index].astype(
+                np.int16
+            ),
             "longitude_index": accepted_lon_index.astype(np.int16),
             "tropopause_altitude": new_tropopause_altitude[keep],
             "surface_altitude": surface_altitude_m[
@@ -2274,23 +2362,27 @@ def _process_month(
                             aer_part.LWI.values,
                             _cloud_fraction_at(radiation, timestamp, lat_slice),
                         )
+                        band_columns = _BandColumns(
+                            species_extinction,
+                            model_height,
+                            model_pressure,
+                            layer_thickness,
+                            tp_part.values.astype(float),
+                            surface_altitude,
+                            aer_part.lat.values.astype(float),
+                            aer_part.lon.values.astype(float),
+                            timestamp,
+                            time_index,
+                            latitude_indices,
+                        )
                         # "all" passes no mask, so its candidates and random
                         # draws match the builder before subsets existed.
                         for subset in _SUBSETS:
-                            reservoirs[band, subset].add(
-                                species_extinction,
-                                model_height,
-                                model_pressure,
-                                layer_thickness,
-                                tp_part.values.astype(float),
-                                surface_altitude,
-                                aer_part.lat.values.astype(float),
-                                aer_part.lon.values.astype(float),
-                                timestamp,
-                                time_index,
-                                latitude_indices,
+                            reservoirs[band, subset].offer(
+                                band_columns,
                                 column_mask=None if subset == "all" else masks[subset],
                             )
+                        del band_columns
                     logging.info(
                         "Processed MERRA2 timestamp %d/%d for %s: %s",
                         time_index + 1,
