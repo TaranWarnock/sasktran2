@@ -50,6 +50,24 @@ _TIERS = {
     "elevated": (0.90, 0.03),
     "extreme": (0.99, 0.005),
 }
+# Column subsets. Each has its own loading levels and selections; "all" is
+# every column, as before subsets existed. They are separate families, not
+# crossed: land/ocean with clear sky would leave too few southern land columns.
+_SUBSETS = ("all", "land", "ocean", "clear_sky")
+_CLEAR_SKY_MAX_CLOUD_FRACTION = 0.2
+_LWI_WATER, _LWI_LAND, _LWI_ICE = 0, 1, 2
+_SUBSET_DEFINITIONS = {
+    "all": "every valid column",
+    "land": "MERRA2 LWI rounded to the nearest integer == 1 (land)",
+    "ocean": (
+        "MERRA2 LWI rounded to the nearest integer == 0 (water, including large "
+        "lakes); sea ice excluded"
+    ),
+    "clear_sky": (
+        f"M2T1NXRAD CLDTOT < {_CLEAR_SKY_MAX_CLOUD_FRACTION}: mean of the hourly "
+        "means 30 minutes either side of the 3-hourly time (00:00 uses 00:30 only)"
+    ),
+}
 # Units of the scenario/month metadata variables. selected_time has none:
 # xarray writes its own time units when encoding datetimes.
 _METADATA_UNITS = {
@@ -101,6 +119,7 @@ _AEROSOL_VARIABLES = [
     "AIRDENS",
     "DELP",
     "RH",
+    "LWI",
     *_COMPONENTS,
 ]
 _METEOROLOGY_VARIABLES = ["H", "PL", "T", "PHIS"]
@@ -126,7 +145,7 @@ _EGM2008_DATABASE_URL = (
     "https://arg.usask.ca/sasktranfiles/sasktran2_db/v_latest/"
     f"{_EGM2008_DATABASE_KEY}"
 )
-_CHECKPOINT_ALGORITHM_VERSION = 5
+_CHECKPOINT_ALGORITHM_VERSION = 6
 # GES DISC reprocessed these periods and publishes them only as stream 401.
 _STREAM_401_PERIODS = (
     (date(2020, 9, 1), date(2020, 9, 30)),
@@ -136,6 +155,7 @@ _PRODUCTS = {
     "aerosol": ("M2I3NVAER", "inst3_3d_aer_Nv"),
     "meteorology": ("M2I3NVASM", "inst3_3d_asm_Nv"),
     "tropopause": ("M2I1NXASM", "inst1_2d_asm_Nx"),
+    "radiation": ("M2T1NXRAD", "tavg1_2d_rad_Nx"),
 }
 _OPTICS_FILES = tuple(sorted({filename for filename, _ in _COMPONENTS.values()}))
 _RESERVOIR_ARRAY_FIELDS = (
@@ -1002,8 +1022,9 @@ def _open_daily_granules(
             _open_granule(staged_locations["aerosol"]) as aerosol,
             _open_granule(staged_locations["meteorology"]) as meteorology,
             _open_granule(staged_locations["tropopause"]) as tropopause,
+            _open_granule(staged_locations["radiation"]) as radiation,
         ):
-            yield identities, aerosol, meteorology, tropopause
+            yield identities, aerosol, meteorology, tropopause, radiation
     else:
         callbacks = (
             {product: partial(identities.__setitem__, product) for product in _PRODUCTS}
@@ -1018,12 +1039,18 @@ def _open_daily_granules(
             _open_granule(
                 locations["tropopause"], callbacks.get("tropopause")
             ) as tropopause,
+            _open_granule(
+                locations["radiation"], callbacks.get("radiation")
+            ) as radiation,
         ):
-            yield identities, aerosol, meteorology, tropopause
+            yield identities, aerosol, meteorology, tropopause, radiation
 
 
 def _validate_inputs(
-    aerosol: xr.Dataset, meteorology: xr.Dataset, tropopause: xr.Dataset
+    aerosol: xr.Dataset,
+    meteorology: xr.Dataset,
+    tropopause: xr.Dataset,
+    radiation: xr.Dataset,
 ) -> None:
     for name, units in [
         ("AIRDENS", "kg m-3"),
@@ -1040,12 +1067,16 @@ def _validate_inputs(
     ]:
         _required_units(meteorology, name, units)
     _required_units(tropopause, "TROPPB", "Pa")
+    _required_units(radiation, "CLDTOT", "1")
     for dimension in ("lat", "lon"):
         if not np.array_equal(aerosol[dimension].values, meteorology[dimension].values):
             msg = f"MERRA2 aerosol and meteorology {dimension} coordinates differ"
             raise ValueError(msg)
         if not np.array_equal(aerosol[dimension].values, tropopause[dimension].values):
             msg = f"MERRA2 aerosol and tropopause {dimension} coordinates differ"
+            raise ValueError(msg)
+        if not np.array_equal(aerosol[dimension].values, radiation[dimension].values):
+            msg = f"MERRA2 aerosol and radiation {dimension} coordinates differ"
             raise ValueError(msg)
     if not np.array_equal(aerosol.time.values, meteorology.time.values):
         msg = "MERRA2 aerosol and meteorology time coordinates differ"
@@ -1071,8 +1102,8 @@ def run_smoke_test(
     locations = _source_locations(day, data_root)
     with _open_daily_granules(
         day, data_root, stage_daily=stage_daily, checkpointing=False
-    ) as (_, aerosol, meteorology, tropopause):
-        _validate_inputs(aerosol, meteorology, tropopause)
+    ) as (_, aerosol, meteorology, tropopause, radiation):
+        _validate_inputs(aerosol, meteorology, tropopause, radiation)
         aerosol_times = aerosol.time.values
         tropopause_time_indices = np.searchsorted(tropopause.time.values, aerosol_times)
         matched = tropopause_time_indices < len(tropopause.time)
@@ -1169,6 +1200,48 @@ def _height_at_pressure(
         msg = "MERRA2 column pressure and height must be finite and monotonic"
         raise ValueError(msg)
     return float(np.interp(tropopause_pressure_pa, pressure, height))
+
+
+def _subset_masks(lwi: np.ndarray, cloud_fraction: np.ndarray) -> dict[str, np.ndarray]:
+    """Columns in each of _SUBSETS, as (latitude, longitude) booleans.
+
+    The M2I3NVAER LWI flag is regridded, so it is fractional in coastal and
+    ice-edge cells (and land is 1.00005, not 1); each cell takes the nearest class.
+    """
+    surface = np.rint(np.asarray(lwi, dtype=float))
+    if not np.isin(surface, (_LWI_WATER, _LWI_LAND, _LWI_ICE)).all():
+        msg = "MERRA2 LWI must be 0 (water), 1 (land) or 2 (ice)"
+        raise ValueError(msg)
+    cloud = np.asarray(cloud_fraction, dtype=float)
+    if cloud.shape != surface.shape or not np.isfinite(cloud).all():
+        msg = "Total cloud fraction must be finite and match the LWI grid"
+        raise ValueError(msg)
+    return {
+        "all": np.ones(surface.shape, dtype=bool),
+        "land": surface == _LWI_LAND,
+        "ocean": surface == _LWI_WATER,
+        "clear_sky": cloud < _CLEAR_SKY_MAX_CLOUD_FRACTION,
+    }
+
+
+def _cloud_fraction_at(
+    radiation: xr.Dataset, timestamp: np.datetime64, lat_slice: slice
+) -> np.ndarray:
+    """Total cloud fraction (latitude, longitude) at an instantaneous time.
+
+    M2T1NXRAD holds hourly means centred on the half hour, so ``timestamp``
+    lies between two of them and their mean is used. At 00:00 only the
+    following hour is in the day's granule, and it is used alone.
+    """
+    times = radiation.time.values
+    half_hour = np.timedelta64(30, "m")
+    stamp = np.datetime64(timestamp, "ns")
+    wanted = [t for t in (stamp - half_hour, stamp + half_hour) if np.any(times == t)]
+    if not wanted:
+        msg = f"No M2T1NXRAD CLDTOT mean within 30 minutes of {timestamp}"
+        raise ValueError(msg)
+    cloud = radiation.CLDTOT.sel(time=wanted).isel(lat=lat_slice).mean("time")
+    return cloud.values.astype(float)
 
 
 def _tropospheric_fraction(
@@ -1366,6 +1439,7 @@ class _WeightedReservoir:
         time: np.datetime64,
         time_index: int,
         latitude_indices: np.ndarray,
+        column_mask: np.ndarray | None = None,
     ) -> None:
         """Offer one timestamp's columns to the reservoir.
 
@@ -1373,7 +1447,8 @@ class _WeightedReservoir:
         leading ``_COMPONENTS`` axis before (level, latitude, longitude).
         A column is valid when its total tropospheric AOD is positive; each
         accepted column keeps its per-species AOD and per-type tropospheric
-        profiles on the catalogue grid.
+        profiles on the catalogue grid. ``column_mask`` (latitude, longitude),
+        if given, limits candidates to its True columns.
         """
         if species_extinction.ndim != 4 or species_extinction.shape[0] != len(
             _COMPONENTS
@@ -1411,6 +1486,14 @@ class _WeightedReservoir:
             np.where(level_weight > 0, extinction * level_weight, 0.0), axis=0
         )
         valid_columns &= np.isfinite(column_aod) & (column_aod > 0)
+        if column_mask is not None:
+            if column_mask.shape != valid_columns.shape:
+                msg = (
+                    "column_mask must have the band's (latitude, longitude) shape "
+                    f"{valid_columns.shape}, got {column_mask.shape}"
+                )
+                raise ValueError(msg)
+            valid_columns &= column_mask
         flat = np.flatnonzero(valid_columns)
         if flat.size == 0:
             return
@@ -1720,7 +1803,7 @@ def _read_column_spectra(
         stage_daily=stage_daily,
         checkpointing=False,
         stager=stager,
-    ) as (_, aerosol, meteorology, tropopause):
+    ) as (_, aerosol, meteorology, tropopause, _radiation):
         return [
             _column_spectrum(
                 aerosol,
@@ -1841,8 +1924,8 @@ def _save_month_checkpoint(
     month: int,
     checkpoint_config: dict,
     last_completed_day: date,
-    rng: np.random.Generator,
-    reservoirs: dict[str, _WeightedReservoir],
+    rngs: dict[str, np.random.Generator],
+    reservoirs: dict[tuple[str, str], _WeightedReservoir],
     source_identities: dict[str, dict[str, dict]],
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1851,15 +1934,18 @@ def _save_month_checkpoint(
         "month": month,
         "checkpoint_config": checkpoint_config,
         "last_completed_day": last_completed_day.isoformat(),
-        "rng_state": rng.bit_generator.state,
+        "rng_states": {
+            subset: generator.bit_generator.state for subset, generator in rngs.items()
+        },
         "source_identities": source_identities,
         "valid_candidates": {
-            band: reservoir.valid_candidates for band, reservoir in reservoirs.items()
+            f"{band}__{subset}": reservoir.valid_candidates
+            for (band, subset), reservoir in reservoirs.items()
         },
     }
     arrays = {
-        f"{band}_{field}": getattr(reservoir, field)
-        for band, reservoir in reservoirs.items()
+        f"{band}__{subset}__{field}": getattr(reservoir, field)
+        for (band, subset), reservoir in reservoirs.items()
         for field in _RESERVOIR_ARRAY_FIELDS
     }
     arrays["metadata"] = np.asarray(json.dumps(metadata, sort_keys=True))
@@ -1883,6 +1969,18 @@ def _save_month_checkpoint(
             temporary_path.unlink(missing_ok=True)
 
 
+def _subset_rngs(seed: int, month: int) -> dict[str, np.random.Generator]:
+    """One random stream per subset; "all" keeps the stream used before subsets."""
+    return {
+        subset: (
+            np.random.default_rng(seed + month)
+            if subset == "all"
+            else np.random.default_rng((seed, month, index))
+        )
+        for index, subset in enumerate(_SUBSETS)
+    }
+
+
 def _month_days(month: int, start_year: int, end_year: int) -> list[date]:
     return [
         date(year, month, day)
@@ -1898,8 +1996,8 @@ def _load_month_checkpoint(
     start_year: int,
     end_year: int,
     data_root: Path | None,
-    rng: np.random.Generator,
-    reservoirs: dict[str, _WeightedReservoir],
+    rngs: dict[str, np.random.Generator],
+    reservoirs: dict[tuple[str, str], _WeightedReservoir],
 ) -> tuple[date, dict[str, dict[str, dict]]] | None:
     if not path.is_file():
         return None
@@ -1967,9 +2065,9 @@ def _load_month_checkpoint(
                         identity_days,
                         day.isoformat(),
                     )
-            for band, reservoir in reservoirs.items():
+            for (band, subset), reservoir in reservoirs.items():
                 fields = {
-                    field: checkpoint[f"{band}_{field}"].copy()
+                    field: checkpoint[f"{band}__{subset}__{field}"].copy()
                     for field in _RESERVOIR_ARRAY_FIELDS
                 }
                 sample_count = len(fields["keys"])
@@ -1984,12 +2082,13 @@ def _load_month_checkpoint(
                     raise ValueError(msg)
                 for field, values in fields.items():
                     setattr(reservoir, field, values)
-                valid_candidates = metadata["valid_candidates"][band]
+                valid_candidates = metadata["valid_candidates"][f"{band}__{subset}"]
                 if valid_candidates < sample_count:
                     msg = f"Invalid candidate count in checkpoint: {path}"
                     raise ValueError(msg)
                 reservoir.valid_candidates = int(valid_candidates)
-            rng.bit_generator.state = metadata["rng_state"]
+            for subset, generator in rngs.items():
+                generator.bit_generator.state = metadata["rng_states"][subset]
     except (KeyError, OSError, json.JSONDecodeError) as exc:
         msg = (
             f"Unable to read or validate MERRA2 checkpoint {path}; remove the "
@@ -2015,8 +2114,12 @@ def _process_month(
     stage_daily: bool = False,
 ) -> list[dict]:
     _redact_root_handlers()
-    rng = np.random.default_rng(seed + month)
-    reservoirs = {band: _WeightedReservoir(reservoir_size, rng) for band in _BANDS}
+    rngs = _subset_rngs(seed, month)
+    reservoirs = {
+        (band, subset): _WeightedReservoir(reservoir_size, rngs[subset])
+        for band in _BANDS
+        for subset in _SUBSETS
+    }
     days = _month_days(month, start_year, end_year)
     total_days = len(days)
     processed_days = 0
@@ -2041,7 +2144,7 @@ def _process_month(
             start_year,
             end_year,
             data_root,
-            rng,
+            rngs,
             reservoirs,
         )
         if checkpoint_state is not None:
@@ -2081,8 +2184,9 @@ def _process_month(
                 aerosol,
                 meteorology,
                 tropopause,
+                radiation,
             ):
-                _validate_inputs(aerosol, meteorology, tropopause)
+                _validate_inputs(aerosol, meteorology, tropopause, radiation)
                 latitudes = aerosol.lat.values
                 times = aerosol.time.values
                 logging.info(
@@ -2166,19 +2270,27 @@ def _process_month(
                                 * delp
                                 / model_pressure
                             )
-                        reservoirs[band].add(
-                            species_extinction,
-                            model_height,
-                            model_pressure,
-                            layer_thickness,
-                            tp_part.values.astype(float),
-                            surface_altitude,
-                            aer_part.lat.values.astype(float),
-                            aer_part.lon.values.astype(float),
-                            timestamp,
-                            time_index,
-                            latitude_indices,
+                        masks = _subset_masks(
+                            aer_part.LWI.values,
+                            _cloud_fraction_at(radiation, timestamp, lat_slice),
                         )
+                        # "all" passes no mask, so its candidates and random
+                        # draws match the builder before subsets existed.
+                        for subset in _SUBSETS:
+                            reservoirs[band, subset].add(
+                                species_extinction,
+                                model_height,
+                                model_pressure,
+                                layer_thickness,
+                                tp_part.values.astype(float),
+                                surface_altitude,
+                                aer_part.lat.values.astype(float),
+                                aer_part.lon.values.astype(float),
+                                timestamp,
+                                time_index,
+                                latitude_indices,
+                                column_mask=None if subset == "all" else masks[subset],
+                            )
                     logging.info(
                         "Processed MERRA2 timestamp %d/%d for %s: %s",
                         time_index + 1,
@@ -2196,7 +2308,7 @@ def _process_month(
                     month,
                     checkpoint_config,
                     day,
-                    rng,
+                    rngs,
                     reservoirs,
                     source_identities,
                 )
@@ -2213,46 +2325,52 @@ def _process_month(
 
     selections = []
     for band in _BANDS:
-        reservoir = reservoirs[band]
-        logging.info(
-            "Month %02d %s sampled %d/%d valid columns",
-            month,
-            band,
-            reservoir.aod.size,
-            reservoir.valid_candidates,
-        )
-        for aerosol_type in _AEROSOL_TYPES:
-            for loading, (quantile, half_width) in _TIERS.items():
-                try:
-                    index, percentile, count, lower, upper = reservoir.select_tier(
-                        quantile, half_width, aerosol_type
+        for subset in _SUBSETS:
+            reservoir = reservoirs[band, subset]
+            logging.info(
+                "Month %02d %s %s sampled %d/%d valid columns",
+                month,
+                band,
+                subset,
+                reservoir.aod.size,
+                reservoir.valid_candidates,
+            )
+            for aerosol_type in _AEROSOL_TYPES:
+                for loading, (quantile, half_width) in _TIERS.items():
+                    try:
+                        index, percentile, count, lower, upper = reservoir.select_tier(
+                            quantile, half_width, aerosol_type
+                        )
+                    except ValueError as exc:
+                        msg = (
+                            f"Month {month:02d} {band} {subset} {aerosol_type} "
+                            f"{loading}: {exc}"
+                        )
+                        raise ValueError(msg) from exc
+                    timestamp = np.datetime_as_string(reservoir.time[index], unit="s")
+                    selections.append(
+                        (
+                            band,
+                            subset,
+                            aerosol_type,
+                            loading,
+                            index,
+                            percentile,
+                            count,
+                            lower,
+                            upper,
+                            timestamp,
+                        )
                     )
-                except ValueError as exc:
-                    msg = f"Month {month:02d} {band} {aerosol_type} {loading}: {exc}"
-                    raise ValueError(msg) from exc
-                timestamp = np.datetime_as_string(reservoir.time[index], unit="s")
-                selections.append(
-                    (
-                        band,
-                        aerosol_type,
-                        loading,
-                        index,
-                        percentile,
-                        count,
-                        lower,
-                        upper,
-                        timestamp,
-                    )
-                )
 
     # Each selected column is read once, even when it was chosen for several
-    # types or loadings, and each day's granules are opened once. Remote days
-    # are staged like the sampling pass (the next selected day downloads while
-    # one is read): a range-read column needs about 1,500 small requests, one
-    # per variable and level, which took about 4 minutes per column on DRAC,
-    # while staging a whole day took about 2 minutes.
-    def source_column(band: str, index: int) -> tuple[int, int, int]:
-        reservoir = reservoirs[band]
+    # subsets, types or loadings, and each day's granules are opened once.
+    # Remote days are staged like the sampling pass (the next selected day
+    # downloads while one is read): a range-read column needs about 1,500 small
+    # requests, one per variable and level, which took about 4 minutes per
+    # column on DRAC, while staging a whole day took about 2 minutes.
+    def source_column(band: str, subset: str, index: int) -> tuple[int, int, int]:
+        reservoir = reservoirs[band, subset]
         return (
             int(reservoir.time_index[index]),
             int(reservoir.latitude_index[index]),
@@ -2260,8 +2378,10 @@ def _process_month(
         )
 
     columns_by_day: dict[str, set[tuple[int, int, int]]] = {}
-    for band, _, _, index, *_, timestamp in selections:
-        columns_by_day.setdefault(timestamp[:10], set()).add(source_column(band, index))
+    for band, subset, _, _, index, *_, timestamp in selections:
+        columns_by_day.setdefault(timestamp[:10], set()).add(
+            source_column(band, subset, index)
+        )
     selected_days = [date.fromisoformat(text) for text in sorted(columns_by_day)]
     column_stager = (
         _DayStager(selected_days, checkpointing=False)
@@ -2304,6 +2424,7 @@ def _process_month(
     result = []
     for (
         band,
+        subset,
         aerosol_type,
         loading,
         index,
@@ -2313,8 +2434,8 @@ def _process_month(
         upper,
         timestamp,
     ) in selections:
-        reservoir = reservoirs[band]
-        column = columns[source_column(band, index)]
+        reservoir = reservoirs[band, subset]
+        column = columns[source_column(band, subset, index)]
         species = _TYPE_SPECIES_INDEX[aerosol_type]
         type_species = column.species_extinction_per_m[:, species, :]
         species_550nm = np.zeros(column.species_extinction_per_m.shape[:2])
@@ -2323,6 +2444,7 @@ def _process_month(
             {
                 "scenario": f"{band}_{loading}",
                 "aerosol_type": aerosol_type,
+                "subset": subset,
                 "month": month,
                 "extinction_per_m": type_species.sum(axis=1),
                 "species_extinction_550nm_per_m": species_550nm,
@@ -2401,6 +2523,8 @@ def build_catalogue(
         "data_root": None if data_root is None else str(data_root.resolve()),
         "optical_tables_sha256": optical_digests,
         "geoid_sha256": _sha256(_geoid_cache_path()),
+        "subsets": list(_SUBSETS),
+        "clear_sky_max_cloud_fraction": _CLEAR_SKY_MAX_CLOUD_FRACTION,
     }
     checkpoint_id = _checkpoint_id(checkpoint_config)
     checkpoint_dir = output / ".checkpoints" / checkpoint_id
@@ -2467,25 +2591,27 @@ def build_catalogue(
     records = [record for group in month_records for record in group]
     scenarios = [f"{band}_{loading}" for band in _BANDS for loading in _TIERS]
     aerosol_types = list(_AEROSOL_TYPES)
+    subsets = list(_SUBSETS)
     months = list(_MONTHS)
     expected_cases = {
-        (scenario, aerosol_type, month)
+        (scenario, aerosol_type, subset, month)
         for scenario in scenarios
         for aerosol_type in aerosol_types
+        for subset in subsets
         for month in months
     }
     actual_cases = {
-        (record["scenario"], record["aerosol_type"], record["month"])
+        (record["scenario"], record["aerosol_type"], record["subset"], record["month"])
         for record in records
     }
     if len(records) != len(expected_cases) or actual_cases != expected_cases:
         msg = (
             "Catalogue generation must produce exactly one profile for every "
-            "scenario/aerosol-type/month case before writing output"
+            "scenario/aerosol-type/subset/month case before writing output"
         )
         raise ValueError(msg)
     altitude_size = len(_TARGET_ALTITUDES_M)
-    case_shape = (len(scenarios), len(aerosol_types), len(months))
+    case_shape = (len(scenarios), len(aerosol_types), len(subsets), len(months))
     extinction = np.zeros(
         (*case_shape, altitude_size, len(wavelengths_nm)), dtype=np.float32
     )
@@ -2521,9 +2647,13 @@ def build_catalogue(
         case = (
             scenarios.index(record["scenario"]),
             aerosol_types.index(record["aerosol_type"]),
+            subsets.index(record["subset"]),
             months.index(record["month"]),
         )
-        label = f"{record['scenario']} {record['aerosol_type']} month {record['month']}"
+        label = (
+            f"{record['scenario']} {record['aerosol_type']} {record['subset']} "
+            f"month {record['month']}"
+        )
         species = np.asarray(record["species_extinction_550nm_per_m"])
         if not np.allclose(
             species.sum(axis=1),
@@ -2558,7 +2688,7 @@ def build_catalogue(
             msg = f"Catalogue build did not select complete metadata for {name}"
             raise ValueError(msg)
 
-    case_dims = ("scenario", "aerosol_type", "month")
+    case_dims = ("scenario", "aerosol_type", "subset", "month")
     dataset = xr.Dataset(
         {
             "extinction_per_m": (
@@ -2651,6 +2781,11 @@ def build_catalogue(
                     "species": json.dumps(_AEROSOL_TYPES),
                 },
             ),
+            "subset": (
+                "subset",
+                subsets,
+                {"definitions": json.dumps(_SUBSET_DEFINITIONS)},
+            ),
             "month": months,
             "species": list(_COMPONENTS),
             "altitude_m": (
@@ -2666,11 +2801,13 @@ def build_catalogue(
         },
         attrs={
             "catalogue_version": "v1",
-            "schema_version": 3,
-            "source_products": "M2I3NVAER, M2I3NVASM, M2I1NXASM",
+            "schema_version": 4,
+            "source_products": "M2I3NVAER, M2I3NVASM, M2I1NXASM, M2T1NXRAD",
             "source_data_version": "MERRA2 5.12.4",
             "source_years": f"{start_year}-{end_year}",
             "tropopause_field": "M2I1NXASM TROPPB (blended tropopause pressure)",
+            "surface_field": "M2I3NVAER LWI (0 water, 1 land, 2 ice)",
+            "cloud_field": "M2T1NXRAD CLDTOT (total cloud area fraction, hourly means)",
             "height_coordinate_definition": (
                 "MERRA2 geopotential height converted to geometric height and "
                 "offset by EGM2008 geoid undulation above the WGS84 ellipsoid"
@@ -2685,7 +2822,9 @@ def build_catalogue(
             "loading_percentile_method": (
                 "Separately for each aerosol type: percentiles of the type's "
                 "tropospheric 550 nm AOD over area-weighted individual columns; "
-                "weighted reservoir sample shared by all types"
+                "weighted reservoir sample shared by all types; done separately "
+                "for each column subset (all, land, ocean, clear_sky), each with "
+                "its own area-weighted reservoir"
             ),
             "loading_windows": json.dumps(_TIERS, sort_keys=True),
             "profile_selection": (
@@ -2737,6 +2876,7 @@ def build_catalogue(
         "months": _MONTHS,
         "latitude_bands": _BANDS,
         "loading_windows": _TIERS,
+        "subsets": _SUBSET_DEFINITIONS,
         # Profiles live in the catalogue; the report keeps only scalar metadata.
         "scenarios": [
             {
@@ -2781,8 +2921,8 @@ def main() -> None:
         "--data-root",
         type=Path,
         help=(
-            "Local root containing M2I1NXASM, M2I3NVAER, and M2I3NVASM "
-            "directories; omit to read from authenticated GES DISC"
+            "Local root containing M2I1NXASM, M2I3NVAER, M2I3NVASM and "
+            "M2T1NXRAD directories; omit to read from authenticated GES DISC"
         ),
     )
     parser.add_argument(

@@ -27,12 +27,13 @@ from sasktran2.database.tropospheric_aerosol import (
 from sasktran2.optical.base import OpticalProperty, OpticalQuantities
 from sasktran2.optical.database import OpticalDatabaseGenericScattererRust
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _REFERENCE_WAVELENGTH_NM = 550.0
 _MONTHS = (1, 4, 7, 10)
 _BANDS = ("sh_midlat", "tropical", "nh_midlat")
 _LOADINGS = ("low", "typical", "elevated", "extreme")
-_CASE_DIMS = ("scenario", "aerosol_type", "month")
+_SUBSETS = ("all", "land", "ocean", "clear_sky")
+_CASE_DIMS = ("scenario", "aerosol_type", "subset", "month")
 _SCENARIO_METADATA = ("latitude_band", "loading")
 _CASE_METADATA = (
     "selection_aod_550nm",
@@ -61,6 +62,16 @@ def _resolve_aerosol_type(aerosol_type: str) -> str:
         f"{code} ({name})" for name, code in MERRA2_AEROSOL_TYPE_NAMES.items()
     )
     msg = f"aerosol_type must be one of {choices}; got {aerosol_type!r}"
+    raise ValueError(msg)
+
+
+def _resolve_subset(subset: str) -> str:
+    """Return the subset name for ``"all"``, ``"land"``, ``"ocean"`` or ``"clear_sky"``."""
+    if isinstance(subset, str):
+        key = subset.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in _SUBSETS:
+            return key
+    msg = f"subset must be one of {', '.join(_SUBSETS)}; got {subset!r}"
     raise ValueError(msg)
 
 
@@ -176,6 +187,9 @@ def _validate_catalogue(data: xr.Dataset) -> None:
     if data.aerosol_type.values.tolist() != list(MERRA2_AEROSOL_TYPES):
         msg = f"Catalogue aerosol types must be exactly {list(MERRA2_AEROSOL_TYPES)}"
         raise ValueError(msg)
+    if data.subset.values.tolist() != list(_SUBSETS):
+        msg = f"Catalogue subsets must be exactly {list(_SUBSETS)}"
+        raise ValueError(msg)
     altitude = _grid(data.altitude_m.values, "Catalogue altitude_m")
     wavelength = _grid(data.wavelength_nm.values, "Catalogue wavelength_nm")
     if altitude[0] < 0 or wavelength[0] <= 0:
@@ -248,6 +262,7 @@ def scenarios(
     aerosol_type: str | None = None,
     version: str = "v1",
     *,
+    subset: str | None = None,
     path: str | Path | None = None,
     db_root: str | Path | None = None,
 ) -> xr.Dataset:
@@ -255,8 +270,10 @@ def scenarios(
 
     If ``month`` is provided, select that exact month from 1, 4, 7, or 10.
     If ``aerosol_type`` is provided (a code such as ``"DU"`` or a name such as
-    ``"dust"``), select that type. ``selection_aod_550nm`` is the selected
-    column's tropospheric AOD of the type; ``column_total_aod_550nm`` is its
+    ``"dust"``), select that type. If ``subset`` is provided (``"all"``,
+    ``"land"``, ``"ocean"`` or ``"clear_sky"``), select the cases chosen from
+    that column subset. ``selection_aod_550nm`` is the selected column's
+    tropospheric AOD of the type; ``column_total_aod_550nm`` is its
     tropospheric AOD of all types.
     """
     data = load_dataset(version, path=path, db_root=db_root)
@@ -265,6 +282,8 @@ def scenarios(
         result = result.sel(month=_validate_month(month), drop=True)
     if aerosol_type is not None:
         result = result.sel(aerosol_type=_resolve_aerosol_type(aerosol_type))
+    if subset is not None:
+        result = result.sel(subset=_resolve_subset(subset))
     return result
 
 
@@ -272,6 +291,7 @@ def profile(
     scenario: str,
     *,
     aerosol_type: str,
+    subset: str = "all",
     month: int,
     wavelength_nm: float = 550.0,
     altitudes_m: np.ndarray | None = None,
@@ -290,6 +310,16 @@ def profile(
     ``"BC"``/``"black_carbon"`` or ``"OC"``/``"organic_carbon"`` (any case).
     Each type's loading levels come from percentiles of that type's own
     tropospheric AOD, and the profile holds only that type's aerosol.
+
+    ``subset`` chooses which columns the loading levels and selected column
+    come from: ``"all"`` (default, every column), ``"land"``, ``"ocean"`` or
+    ``"clear_sky"`` (total cloud fraction below 0.2). Each subset has its own
+    percentiles, so ``"ocean"`` typical sea salt is typical of the ocean, not
+    of the whole band. A scene over land or sea is usually better matched by
+    ``"land"`` or ``"ocean"``; for clear-scene retrievals, ``"clear_sky"``
+    avoids the higher humidity growth and cloud-lifted smoke of cloudy
+    columns. Subsets are not combined: there is no "clear-sky land".
+
     ``month`` must be one of 1, 4, 7, or 10. The default extinction wavelength
     is 550 nm; other wavelengths may be selected within the catalogue's
     spectral range. No stratospheric extension is applied.
@@ -344,6 +374,7 @@ def profile(
         smoothing_fwhm_m,
         ground_altitude_m,
         cut_at_tropopause,
+        subset=subset,
     )
     return _profile(data, case, wavelength_nm, altitudes_m)
 
@@ -506,6 +537,7 @@ def _prepared_case(
     smoothing_fwhm_m: float,
     ground_altitude_m: float | None,
     cut_at_tropopause: bool = True,
+    subset: str = "all",
 ) -> xr.Dataset:
     """Select one case, optionally move it to the model ground and smooth it.
 
@@ -515,6 +547,7 @@ def _prepared_case(
     """
     selected_month = _validate_month(month)
     code = _resolve_aerosol_type(aerosol_type)
+    selected_subset = _resolve_subset(subset)
     names = data.scenario.values.tolist()
     if names.count(scenario) != 1:
         msg = f"Select an exact aerosol scenario; got {scenario!r}, available: {names}"
@@ -530,7 +563,12 @@ def _prepared_case(
         msg = "smoothing_fwhm_m must be finite and nonnegative"
         raise ValueError(msg)
     shift = 0.0
-    case = data.sel(scenario=scenario, aerosol_type=code, month=selected_month)
+    case = data.sel(
+        scenario=scenario,
+        aerosol_type=code,
+        subset=selected_subset,
+        month=selected_month,
+    )
     if ground_altitude_m is not None:
         try:
             ground = float(ground_altitude_m)
@@ -556,6 +594,7 @@ def _prepared_case(
     case.attrs.update(
         scenario=scenario,
         aerosol_type=code,
+        subset=selected_subset,
         month=selected_month,
         cut_at_tropopause=int(bool(cut_at_tropopause)),
         profile_top_m=top,
@@ -658,6 +697,7 @@ def _profile(
             for name in (
                 "scenario",
                 "aerosol_type",
+                "subset",
                 "month",
                 "cut_at_tropopause",
                 "smoothing_fwhm_m",
@@ -950,6 +990,7 @@ def constituent(
     scenario: str,
     *,
     aerosol_type: str,
+    subset: str = "all",
     month: int,
     optical_property: OpticalProperty | None = None,
     wavelength_nm: float = 550.0,
@@ -976,7 +1017,9 @@ def constituent(
     accepted ``aerosol_type`` values), chosen from that type's own loading
     levels. Build a mixture by adding one constituent per type, under
     different names, each at its own loading level, for example elevated dust
-    with typical sulfate.
+    with typical sulfate. ``subset`` (default ``"all"``) chooses the columns
+    the case comes from: ``"land"``, ``"ocean"`` or ``"clear_sky"``; see
+    :func:`profile`.
 
     With the default ``altitudes_m=None`` the profile is remapped onto the
     atmosphere's model altitudes when it is added, conserving AOD: the
@@ -1036,6 +1079,7 @@ def constituent(
         smoothing_fwhm_m,
         ground_altitude_m,
         cut_at_tropopause,
+        subset=subset,
     )
     merra2_optics = optical_property is None
     if merra2_optics:

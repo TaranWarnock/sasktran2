@@ -42,7 +42,7 @@ _BUILD_SPEC.loader.exec_module(build)
 
 # Aerosol type used by the library tests that need just one.
 _TYPE = "DU"
-_CASE_DIMS = ("scenario", "aerosol_type", "month")
+_CASE_DIMS = ("scenario", "aerosol_type", "subset", "month")
 
 
 def _type_species_shares(species):
@@ -63,12 +63,13 @@ def catalogue():
         for loading in ("low", "typical", "elevated", "extreme")
     ]
     aerosol_types = list(build._AEROSOL_TYPES)
+    subsets = list(build._SUBSETS)
     months = [1, 4, 7, 10]
     altitude = np.arange(0.0, 20001.0, 1000.0)
     wavelengths = np.array([250.0, 550.0, 1000.0])
-    shape = (len(scenarios), len(aerosol_types), len(months))
-    i, t, j = np.meshgrid(*(np.arange(size) for size in shape), indexing="ij")
-    scale = (i + 1) * (t + 1) * (j + 1) * 1e-6
+    shape = (len(scenarios), len(aerosol_types), len(subsets), len(months))
+    i, t, s, j = np.meshgrid(*(np.arange(size) for size in shape), indexing="ij")
+    scale = (i + 1) * (t + 1) * (s + 1) * (j + 1) * 1e-6
     # The whole column, as the builder stores it: zero below the surface, and
     # aerosol above the tropopause too. The tropopause (12500 m) lies on a
     # catalogue cell boundary, so cutting there keeps whole cells.
@@ -82,7 +83,7 @@ def catalogue():
     ext[..., altitude < 1000.0, :] = 0
     species = list(build._COMPONENTS)
     shares = _type_species_shares(species)
-    species_ext = shares[None, :, None, :, None] * ext[:, :, :, None, :, 1]
+    species_ext = shares[None, :, None, None, :, None] * ext[:, :, :, :, None, :, 1]
     return xr.Dataset(
         {
             "extinction_per_m": (
@@ -121,12 +122,13 @@ def catalogue():
         coords={
             "scenario": scenarios,
             "aerosol_type": aerosol_types,
+            "subset": subsets,
             "month": months,
             "species": species,
             "altitude_m": ("altitude_m", altitude, {"units": "m"}),
             "wavelength_nm": ("wavelength_nm", wavelengths, {"units": "nm"}),
         },
-        attrs={"catalogue_version": "v1", "schema_version": 3},
+        attrs={"catalogue_version": "v1", "schema_version": 4},
     )
 
 
@@ -144,13 +146,19 @@ def test_load_scenarios_and_profile(catalogue, catalogue_path):
         == hashlib.sha256(catalogue_path.read_bytes()).hexdigest()
     )
     listing = aerosol.scenarios(path=catalogue_path)
-    assert listing.sizes == {"scenario": 12, "aerosol_type": 5, "month": 4}
+    assert listing.sizes == {
+        "scenario": 12,
+        "aerosol_type": 5,
+        "subset": 4,
+        "month": 4,
+    }
     assert aerosol.scenarios(month=4, path=catalogue_path).sizes == {
         "scenario": 12,
         "aerosol_type": 5,
+        "subset": 4,
     }
     dust = aerosol.scenarios(month=4, aerosol_type="dust", path=catalogue_path)
-    assert dust.sizes == {"scenario": 12}
+    assert dust.sizes == {"scenario": 12, "subset": 4}
     assert dust.aerosol_type.item() == "DU"
     assert dust.latitude_band.sel(scenario="tropical_typical").item() == "tropical"
 
@@ -197,7 +205,9 @@ def offgrid_catalogue_path(offgrid_catalogue, tmp_path):
 
 
 def _case(catalogue, scenario="tropical_typical", month=4):
-    return catalogue.sel(scenario=scenario, aerosol_type=_TYPE, month=month)
+    return catalogue.sel(
+        scenario=scenario, aerosol_type=_TYPE, subset="all", month=month
+    )
 
 
 def _cut_extinction(case, wavelength_nm=550.0):
@@ -705,8 +715,85 @@ def test_every_aerosol_type_name_selects_its_own_case(catalogue, catalogue_path)
             "nh_midlat_low", aerosol_type=code, month=7, path=catalogue_path
         )
         assert_array_equal(by_name.extinction_per_m, by_code.extinction_per_m)
-        source = catalogue.sel(scenario="nh_midlat_low", aerosol_type=code, month=7)
+        source = catalogue.sel(
+            scenario="nh_midlat_low", aerosol_type=code, subset="all", month=7
+        )
         assert_allclose(by_code.extinction_per_m, _cut_extinction(source))
+
+
+@pytest.mark.parametrize(
+    ("subset", "expected"),
+    [
+        ("all", "all"),
+        ("LAND", "land"),
+        (" ocean ", "ocean"),
+        ("clear-sky", "clear_sky"),
+        ("Clear sky", "clear_sky"),
+    ],
+)
+def test_subset_accepts_names_in_any_case(catalogue_path, subset, expected):
+    result = aerosol.profile(
+        "tropical_typical",
+        aerosol_type=_TYPE,
+        subset=subset,
+        month=4,
+        path=catalogue_path,
+    )
+    assert result.attrs["subset"] == expected
+
+
+def test_subsets_select_their_own_case(catalogue, catalogue_path):
+    aods = []
+    for subset in build._SUBSETS:
+        result = aerosol.profile(
+            "tropical_typical",
+            aerosol_type=_TYPE,
+            subset=subset,
+            month=4,
+            path=catalogue_path,
+        )
+        source = catalogue.sel(
+            scenario="tropical_typical", aerosol_type=_TYPE, subset=subset, month=4
+        )
+        assert_allclose(result.extinction_per_m, _cut_extinction(source))
+        assert result.attrs["subset"] == subset
+        aods.append(float(result.tropospheric_aod))
+    # The fixture scales each subset differently, so each selection is distinct.
+    assert len(set(np.round(aods, 12))) == len(build._SUBSETS)
+
+
+def test_default_subset_is_all(catalogue_path):
+    default = aerosol.profile(
+        "tropical_typical", aerosol_type=_TYPE, month=4, path=catalogue_path
+    )
+    explicit = aerosol.profile(
+        "tropical_typical",
+        aerosol_type=_TYPE,
+        subset="all",
+        month=4,
+        path=catalogue_path,
+    )
+    assert_array_equal(default.extinction_per_m, explicit.extinction_per_m)
+
+
+def test_unknown_subset_lists_the_choices(catalogue_path):
+    with pytest.raises(ValueError, match="all, land, ocean, clear_sky"):
+        aerosol.profile(
+            "tropical_typical",
+            aerosol_type=_TYPE,
+            subset="desert",
+            month=4,
+            path=catalogue_path,
+        )
+
+
+def test_scenarios_select_a_subset(catalogue_path):
+    listed = aerosol.scenarios(
+        month=7, aerosol_type="SS", subset="ocean", path=catalogue_path
+    )
+    assert "subset" not in listed.dims
+    assert listed.subset.item() == "ocean"
+    assert "subset" in aerosol.scenarios(path=catalogue_path).dims
 
 
 def test_uncut_profile_keeps_aerosol_above_the_tropopause(catalogue, catalogue_path):
@@ -818,7 +905,9 @@ def test_constituents_of_two_types_add_up(catalogue_path, wide_optics_root):
         ("species", "species_extinction_550nm_per_m"),
         ("humidity", "relative_humidity"),
         ("schema2", "schema/version"),
+        ("schema3", "schema/version"),
         ("types", "aerosol types"),
+        ("subsets", "subsets"),
         ("outside", "outside each case's aerosol type"),
     ],
 )
@@ -827,6 +916,12 @@ def test_invalid_catalogue(catalogue, tmp_path, change, message):
         catalogue.attrs["schema_version"] = 1
     elif change == "schema2":
         catalogue.attrs["schema_version"] = 2
+    elif change == "schema3":
+        # A schema-3 catalogue: no subset dimension.
+        catalogue = catalogue.sel(subset="all", drop=True)
+        catalogue.attrs["schema_version"] = 3
+    elif change == "subsets":
+        catalogue = catalogue.isel(subset=slice(0, 3))
     elif change == "types":
         catalogue = catalogue.isel(aerosol_type=slice(0, 4))
     elif change == "outside":
@@ -883,7 +978,7 @@ def _expected_mixture(catalogue):
     # Synthetic tables: every species has the same bext at a given RH, so the
     # mass weights reduce to the stored species shares.
     shares = (
-        catalogue.species_extinction_550nm_per_m.sel(aerosol_type=_TYPE)
+        catalogue.species_extinction_550nm_per_m.sel(aerosol_type=_TYPE, subset="all")
         .isel(scenario=0, month=0, altitude_m=1)
         .values
     )
@@ -1396,6 +1491,7 @@ def test_multi_year_month_skips_days_outside_the_month(tmp_path, monkeypatch):
             xr.Dataset(coords={"lat": [0.0], "time": np.array([], "M8[ns]")}),
             None,
             xr.Dataset(coords={"time": np.array([], "M8[ns]")}),
+            xr.Dataset(coords={"time": np.array([], "M8[ns]")}),
         )
 
     monkeypatch.setattr(build, "_open_daily_granules", record_day)
@@ -1451,6 +1547,7 @@ def test_smoke_test_reads_and_processes_one_column(
                 np.full((2, 3, 1, 1), 0.5),
                 {"units": "1"},
             ),
+            "LWI": (("time", "lat", "lon"), np.zeros((2, 1, 1)), {"units": "1"}),
             **{
                 species: (
                     ("time", "lev", "lat", "lon"),
@@ -1515,10 +1612,34 @@ def test_smoke_test_reads_and_processes_one_column(
             "lev": [1, 2, 3],
         },
     )
+    # M2T1NXRAD holds hourly means centred on the half hour.
+    radiation = xr.Dataset(
+        {
+            "CLDTOT": (
+                ("time", "lat", "lon"),
+                np.full((4, 1, 1), 0.1),
+                {"units": "1"},
+            )
+        },
+        coords={
+            "time": np.array(
+                [
+                    "2024-01-01T00:30:00",
+                    "2024-01-01T01:30:00",
+                    "2024-01-01T02:30:00",
+                    "2024-01-01T03:30:00",
+                ],
+                dtype="datetime64[s]",
+            ),
+            "lat": coords["lat"],
+            "lon": coords["lon"],
+        },
+    )
     datasets = {
         "aerosol": aerosol,
         "meteorology": meteorology,
         "tropopause": tropopause,
+        "radiation": radiation,
     }
 
     opened, downloaded = [], []
@@ -1647,7 +1768,7 @@ def test_selected_columns_open_granules_like_the_daily_pass(monkeypatch, stage_d
     @contextmanager
     def open_daily_granules(day, data_root, **kwargs):
         opened.append((day, data_root, kwargs))
-        yield {}, "aerosol", "meteorology", "tropopause"
+        yield {}, "aerosol", "meteorology", "tropopause", "radiation"
 
     monkeypatch.setattr(build, "_open_daily_granules", open_daily_granules)
     monkeypatch.setattr(
@@ -1979,7 +2100,7 @@ def test_daily_staging_downloads_remote_granules_and_cleans_temporary_files(
             None,
             stage_daily=True,
             checkpointing=True,
-        ) as (identities, aerosol, meteorology, tropopause):
+        ) as (identities, aerosol, meteorology, tropopause, radiation):
             assert identities == {
                 product: build._source_identity(location)
                 for product, location in locations.items()
@@ -1987,6 +2108,7 @@ def test_daily_staging_downloads_remote_granules_and_cleans_temporary_files(
             assert aerosol["sample"].load().item() == 3.0
             assert meteorology["sample"].load().item() == 3.0
             assert tropopause["sample"].load().item() == 3.0
+            assert radiation["sample"].load().item() == 3.0
             assert len(list(tmp_path.glob("sasktran2-merra2-20240101-*"))) == 1
         assert not list(tmp_path.glob("sasktran2-merra2-20240101-*"))
     finally:
@@ -2090,6 +2212,131 @@ def test_area_weighted_reservoir_keeps_representative_profiles():
     # No sea salt anywhere: there is no column to choose.
     with pytest.raises(ValueError, match="positive SS AOD"):
         reservoir.select_tier(0.5, 0.03, "SS")
+
+
+def test_reservoir_column_mask_restricts_candidates():
+    nlon = 400
+    longitude = np.arange(nlon, dtype=float)
+    latitude = np.array([45.0])
+    extinction = np.full((2, 1, nlon), 1e-6)
+    height = np.broadcast_to(
+        np.array([1000.0, 3000.0])[:, None, None], extinction.shape
+    )
+    pressure = np.broadcast_to(
+        np.array([90000.0, 30000.0])[:, None, None], extinction.shape
+    )
+    layer = np.broadcast_to(np.array([1000.0, 1000.0])[:, None, None], extinction.shape)
+    species = list(build._COMPONENTS)
+    species_extinction = np.zeros((len(species), *extinction.shape))
+    species_extinction[species.index("SO4")] = extinction
+    mask = np.zeros((1, nlon), dtype=bool)
+    mask[0, ::4] = True
+    reservoir = build._WeightedReservoir(1000, np.random.default_rng(3))
+    reservoir.add(
+        species_extinction,
+        height,
+        pressure,
+        layer,
+        np.full((1, nlon), 60000.0),
+        np.zeros((1, nlon)),
+        latitude,
+        longitude,
+        np.datetime64("2026-01-01T00:00"),
+        0,
+        np.array([160]),
+        column_mask=mask,
+    )
+    # Only the masked columns are candidates, and only they are counted.
+    assert reservoir.valid_candidates == mask.sum()
+    assert reservoir.aod.size == mask.sum()
+    assert np.all(reservoir.longitude_index % 4 == 0)
+
+    with pytest.raises(ValueError, match="column_mask"):
+        reservoir.add(
+            species_extinction,
+            height,
+            pressure,
+            layer,
+            np.full((1, nlon), 60000.0),
+            np.zeros((1, nlon)),
+            latitude,
+            longitude,
+            np.datetime64("2026-01-01T03:00"),
+            1,
+            np.array([160]),
+            column_mask=np.ones((2, nlon), dtype=bool),
+        )
+
+
+def test_subset_masks_classify_surface_and_cloud():
+    lwi = np.array([[0.0, 1.0, 2.0, 1.0]])
+    cloud = np.array([[0.1, 0.5, 0.0, 0.19999]])
+    masks = build._subset_masks(lwi, cloud)
+    assert list(masks) == list(build._SUBSETS)
+    assert_array_equal(masks["all"], [[True, True, True, True]])
+    assert_array_equal(masks["land"], [[False, True, False, True]])
+    # Sea ice is neither land nor ocean.
+    assert_array_equal(masks["ocean"], [[True, False, False, False]])
+    assert_array_equal(masks["clear_sky"], [[True, False, True, True]])
+    # The regridded flag is fractional at coasts and ice edges; land is 1.00005.
+    masks = build._subset_masks(
+        np.array([[1.00005484, 0.3, 0.7, 1.4, 1.6]]), np.zeros((1, 5))
+    )
+    assert_array_equal(masks["land"], [[True, False, True, True, False]])
+    assert_array_equal(masks["ocean"], [[False, True, False, False, False]])
+    with pytest.raises(ValueError, match="LWI"):
+        build._subset_masks(np.array([[3.0]]), np.array([[0.0]]))
+    with pytest.raises(ValueError, match="cloud fraction"):
+        build._subset_masks(np.array([[1.0]]), np.array([[np.nan]]))
+
+
+def _radiation(times):
+    return xr.Dataset(
+        {
+            "CLDTOT": (
+                ("time", "lat", "lon"),
+                np.arange(len(times), dtype=float)[:, None, None]
+                * np.ones((len(times), 3, 2)),
+                {"units": "1"},
+            )
+        },
+        coords={
+            "time": np.array(times, dtype="datetime64[ns]"),
+            "lat": [0.0, 0.5, 1.0],
+            "lon": [0.0, 0.625],
+        },
+    )
+
+
+def test_cloud_fraction_averages_the_hours_either_side():
+    times = [f"2024-01-01T{hour:02d}:30" for hour in range(24)]
+    radiation = _radiation(times)
+    # 03:00 lies between the 02:30 (value 2) and 03:30 (value 3) means.
+    cloud = build._cloud_fraction_at(
+        radiation, np.datetime64("2024-01-01T03:00"), slice(1, 3)
+    )
+    assert cloud.shape == (2, 2)
+    assert_allclose(cloud, 2.5)
+    # 00:00 has only the following hour in the day's file.
+    assert_allclose(
+        build._cloud_fraction_at(
+            radiation, np.datetime64("2024-01-01T00:00"), slice(0, 3)
+        ),
+        0.0,
+    )
+    with pytest.raises(ValueError, match="CLDTOT"):
+        build._cloud_fraction_at(
+            radiation, np.datetime64("2024-01-02T06:00"), slice(0, 3)
+        )
+
+
+def test_all_subset_keeps_the_original_random_stream():
+    rngs = build._subset_rngs(42, 7)
+    assert list(rngs) == list(build._SUBSETS)
+    # "all" draws exactly what the builder drew before subsets existed.
+    assert_allclose(rngs["all"].random(5), np.random.default_rng(49).random(5))
+    others = [rngs[name].random(5) for name in build._SUBSETS[1:]]
+    assert len({tuple(values) for values in others}) == len(others)
 
 
 def _synthetic_reservoir(rng, size, species_alpha=None):
@@ -2239,8 +2486,12 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
         raise AssertionError(msg)
 
     monkeypatch.setattr(build, "_source_identity", source_identity)
-    rng = np.random.default_rng(43)
-    reservoirs = {band: build._WeightedReservoir(1000, rng) for band in build._BANDS}
+    rngs = build._subset_rngs(43, month)
+    reservoirs = {
+        (band, subset): build._WeightedReservoir(1000, rngs[subset])
+        for band in build._BANDS
+        for subset in build._SUBSETS
+    }
     for reservoir in reservoirs.values():
         reservoir.keys = np.linspace(-1.0, -0.01, 1000)
         reservoir.aod = np.linspace(0.01, 1.0, 1000)
@@ -2264,11 +2515,11 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
         month,
         config,
         build.date(2024, 1, 31),
-        rng,
+        rngs,
         reservoirs,
         source_identities,
     )
-    expected_random = rng.random(3)
+    expected_random = {name: rngs[name].random(3) for name in build._SUBSETS}
 
     with pytest.raises(ValueError, match="algorithm version do not match"):
         build._load_month_checkpoint(
@@ -2278,7 +2529,7 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
             2024,
             2024,
             None,
-            np.random.default_rng(0),
+            build._subset_rngs(0, month),
             {},
         )
 
@@ -2291,14 +2542,16 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
             2024,
             2024,
             None,
-            np.random.default_rng(0),
+            build._subset_rngs(0, month),
             {},
         )
     changed_source = False
 
-    resumed_rng = np.random.default_rng(0)
+    resumed_rngs = build._subset_rngs(0, month)
     resumed_reservoirs = {
-        band: build._WeightedReservoir(1000, resumed_rng) for band in build._BANDS
+        (band, subset): build._WeightedReservoir(1000, resumed_rngs[subset])
+        for band in build._BANDS
+        for subset in build._SUBSETS
     }
     last_completed_day, restored_source_identities = build._load_month_checkpoint(
         checkpoint_path,
@@ -2307,20 +2560,19 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
         2024,
         2024,
         None,
-        resumed_rng,
+        resumed_rngs,
         resumed_reservoirs,
     )
     assert last_completed_day == build.date(2024, 1, 31)
     assert restored_source_identities == source_identities
-    assert_allclose(resumed_rng.random(3), expected_random)
-    for band in build._BANDS:
-        assert_allclose(resumed_reservoirs[band].aod, reservoirs[band].aod)
-        assert_array_equal(resumed_reservoirs[band].time, reservoirs[band].time)
-        assert_allclose(
-            resumed_reservoirs[band].species_aod, reservoirs[band].species_aod
-        )
+    for name in build._SUBSETS:
+        assert_allclose(resumed_rngs[name].random(3), expected_random[name])
+    for key, reservoir in reservoirs.items():
+        assert_allclose(resumed_reservoirs[key].aod, reservoir.aod)
+        assert_array_equal(resumed_reservoirs[key].time, reservoir.time)
+        assert_allclose(resumed_reservoirs[key].species_aod, reservoir.species_aod)
         assert_array_equal(
-            resumed_reservoirs[band].type_profiles, reservoirs[band].type_profiles
+            resumed_reservoirs[key].type_profiles, reservoir.type_profiles
         )
 
     def unexpected_source_read(*_args, **_kwargs):
@@ -2353,10 +2605,17 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
         stage_daily=stage_daily,
     )
     assert len(records) == (
-        len(build._BANDS) * len(build._AEROSOL_TYPES) * len(build._TIERS)
+        len(build._BANDS)
+        * len(build._SUBSETS)
+        * len(build._AEROSOL_TYPES)
+        * len(build._TIERS)
     )
-    assert {(record["aerosol_type"], record["scenario"]) for record in records} == {
-        (aerosol_type, f"{band}_{tier}")
+    assert {
+        (record["subset"], record["aerosol_type"], record["scenario"])
+        for record in records
+    } == {
+        (subset, aerosol_type, f"{band}_{tier}")
+        for subset in build._SUBSETS
         for aerosol_type in build._AEROSOL_TYPES
         for band in build._BANDS
         for tier in build._TIERS
@@ -2439,14 +2698,14 @@ def test_multi_year_checkpoint_validates_only_days_in_the_month(tmp_path, monkey
             month,
             config,
             completed_days[-1],
-            np.random.default_rng(1),
+            build._subset_rngs(1, month),
             {},
             identities,
         )
 
     def load():
         return build._load_month_checkpoint(
-            path, month, config, 2023, 2024, None, np.random.default_rng(0), {}
+            path, month, config, 2023, 2024, None, build._subset_rngs(0, month), {}
         )
 
     save(source_identities)
@@ -2516,7 +2775,8 @@ def _fake_records(month, wavelengths_nm, species_scale=1.0):
     column = _fake_column(wavelengths_nm)
     reference = int(np.flatnonzero(np.asarray(wavelengths_nm) == 550.0)[0])
     records = []
-    for band in build._BANDS:
+    cases = [(band, subset) for band in build._BANDS for subset in build._SUBSETS]
+    for band, subset in cases:
         for aerosol_type, positions in build._TYPE_SPECIES_INDEX.items():
             spectra = column.species_extinction_per_m[:, positions, :]
             species_550nm = np.zeros(column.species_extinction_per_m.shape[:2])
@@ -2527,6 +2787,7 @@ def _fake_records(month, wavelengths_nm, species_scale=1.0):
                 {
                     "scenario": f"{band}_{tier}",
                     "aerosol_type": aerosol_type,
+                    "subset": subset,
                     "month": month,
                     "extinction_per_m": spectra.sum(axis=1),
                     "species_extinction_550nm_per_m": species_550nm,
@@ -2587,9 +2848,15 @@ def test_build_catalogue_writes_species_extinction_and_humidity(
     )
 
     with xr.open_dataset(path) as catalogue:
-        assert catalogue.attrs["schema_version"] == 3
+        assert catalogue.attrs["schema_version"] == 4
         assert catalogue.species.values.tolist() == list(build._COMPONENTS)
         assert catalogue.aerosol_type.values.tolist() == list(build._AEROSOL_TYPES)
+        assert catalogue.subset.values.tolist() == list(build._SUBSETS)
+        assert (
+            json.loads(catalogue.subset.attrs["definitions"])
+            == build._SUBSET_DEFINITIONS
+        )
+        assert "M2T1NXRAD" in catalogue.attrs["source_products"]
         assert catalogue.extinction_per_m.dims == (
             *_CASE_DIMS,
             "altitude_m",
@@ -2617,9 +2884,13 @@ def test_build_catalogue_writes_species_extinction_and_humidity(
         assert catalogue.selection_aod_550nm.dims == _CASE_DIMS
         assert catalogue.selection_species_aod_fraction.dims == (*_CASE_DIMS, "species")
     report = json.loads((tmp_path / "output" / "build_report_v1.json").read_text())
-    assert len(report["scenarios"]) == 12 * len(build._AEROSOL_TYPES) * 4
+    assert len(report["scenarios"]) == (
+        12 * len(build._AEROSOL_TYPES) * len(build._SUBSETS) * 4
+    )
+    assert report["subsets"] == build._SUBSET_DEFINITIONS
     for scenario in report["scenarios"]:
         assert scenario["aerosol_type"] in build._AEROSOL_TYPES
+        assert scenario["subset"] in build._SUBSETS
         assert not {
             "extinction_per_m",
             "species_extinction_550nm_per_m",
@@ -2669,7 +2940,7 @@ def test_builder_catalogue_loads_and_builds_the_default_constituent(
     ):
         assert_allclose(
             catalogue[name].sel(
-                scenario="tropical_extreme", aerosol_type="DU", month=7
+                scenario="tropical_extreme", aerosol_type="DU", subset="all", month=7
             ),
             dust_mix,
         )
@@ -2677,6 +2948,16 @@ def test_builder_catalogue_loads_and_builds_the_default_constituent(
         constituent = aerosol.constituent(
             "tropical_extreme",
             aerosol_type=name,
+            month=7,
+            path=path,
+            optics_root=optics,
+        )
+        assert isinstance(constituent, sk.constituent.ExtinctionScatterer)
+    for subset in build._SUBSETS:
+        constituent = aerosol.constituent(
+            "tropical_extreme",
+            aerosol_type="DU",
+            subset=subset,
             month=7,
             path=path,
             optics_root=optics,
@@ -2737,6 +3018,28 @@ def test_build_catalogue_rejects_species_outside_the_aerosol_type(
             start_year=2024,
             end_year=2024,
         )
+
+
+def test_build_catalogue_requires_every_subset(optics_root, tmp_path, monkeypatch):
+    _, wavelengths = build.load_efficiency_profiles(optics_root)
+    _patch_catalogue_inputs(
+        monkeypatch,
+        tmp_path,
+        lambda month: [
+            record
+            for record in _fake_records(month, wavelengths)
+            if record["subset"] != "clear_sky"
+        ],
+    )
+    with pytest.raises(ValueError, match="scenario/aerosol-type/subset/month"):
+        build.build_catalogue(
+            optics_root,
+            tmp_path / "output",
+            data_root=tmp_path,
+            start_year=2024,
+            end_year=2024,
+        )
+    assert not (tmp_path / "output" / "tropospheric_aerosol_v1.nc").exists()
 
 
 def test_failed_month_is_reported_when_it_fails_and_others_finish(
