@@ -176,9 +176,14 @@ The five required optical files are:
 
 The builder maps aerosol species to optical bins using the MERRA2 optical
 property tables, then applies the mass-mixing-ratio conversion, relative-
-humidity interpolation, and `bext` calculations. Extinction is integrated
-over hydrostatic model-layer thickness up to the tropopause height (`TROPPB`
-interpolated in pressure between model levels). The layer containing the
+humidity interpolation, and `bext` calculations. Extinction is integrated up
+to the tropopause height (`TROPPB` interpolated in pressure between model
+levels) over each layer's mass-path thickness `DELP / (g * AIRDENS)`.
+Extinction includes `AIRDENS`, so each layer's AOD is its aerosol mass per unit
+area (mixing ratio times `DELP / g`) times the mass extinction efficiency, as in
+MERRA-2's own AOD, with no temperature involved. Earlier builds used the
+dry-air hydrostatic thickness `R_d T / g * DELP / PL`, which put median column
+AOD 0.2-0.7% low because `AIRDENS` includes water vapour. The layer containing the
 tropopause counts only below it: `TROPPB` usually equals a model level's
 pressure, so counting that whole layer in or out would put half a layer of AOD
 above the tropopause or leave a gap below it. Individual

@@ -123,7 +123,7 @@ _AEROSOL_VARIABLES = [
     "LWI",
     *_COMPONENTS,
 ]
-_METEOROLOGY_VARIABLES = ["H", "PL", "T", "PHIS"]
+_METEOROLOGY_VARIABLES = ["H", "PL", "PHIS"]
 # Catalogue grid: the whole MERRA2 column, whose 72 levels reach about 80 km
 # (model top 0.01 hPa). 250 m up to 20 km, which holds the troposphere, then
 # 1 km to 50 km and 2 km above; AOD above the top point folds into it.
@@ -138,7 +138,6 @@ _TARGET_ALTITUDES_M = np.concatenate(
 _SELECTION_ALTITUDES_M = _TARGET_ALTITUDES_M[_TARGET_ALTITUDES_M <= 20000.0]
 _WAVELENGTH_DECIMALS_NM = 2
 _REFERENCE_WAVELENGTH_NM = 550.0
-_GAS_CONSTANT_DRY_AIR = 287.05
 _STANDARD_GRAVITY = 9.80665
 _GES_DISC_ROOT = "https://data.gesdisc.earthdata.nasa.gov/data/MERRA2"
 _EGM2008_DATABASE_KEY = "geodesy/EGM2008/EGM2008_MERRA2.nc"
@@ -146,7 +145,7 @@ _EGM2008_DATABASE_URL = (
     "https://arg.usask.ca/sasktranfiles/sasktran2_db/v_latest/"
     f"{_EGM2008_DATABASE_KEY}"
 )
-_CHECKPOINT_ALGORITHM_VERSION = 6
+_CHECKPOINT_ALGORITHM_VERSION = 7
 # GES DISC reprocessed these periods and publishes them only as stream 401.
 _STREAM_401_PERIODS = (
     (date(2020, 9, 1), date(2020, 9, 30)),
@@ -1185,7 +1184,6 @@ def _validate_inputs(
     for name, units in [
         ("H", "m"),
         ("PL", "Pa"),
-        ("T", "K"),
         ("PHIS", "m+2 s-2"),
     ]:
         _required_units(meteorology, name, units)
@@ -1268,12 +1266,9 @@ def run_smoke_test(
     surface_height = _geopotential_to_geometric_height(
         meteorology_column.PHIS.values.astype(float) / _STANDARD_GRAVITY, latitude
     )
-    temperature = meteorology_column.T.values.astype(float)
-    delp = aerosol_column.DELP.values.astype(float)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        layer_thickness = (
-            _GAS_CONSTANT_DRY_AIR * temperature / _STANDARD_GRAVITY * delp / pressure
-        )
+    layer_thickness = _layer_mass_thickness(
+        aerosol_column.DELP.values, aerosol_column.AIRDENS.values
+    )
     fraction, _ = _tropospheric_fraction(
         height.T, pressure.T, tropopause_pressures, surface_height
     )
@@ -1365,6 +1360,24 @@ def _cloud_fraction_at(
         raise ValueError(msg)
     cloud = radiation.CLDTOT.sel(time=wanted).isel(lat=lat_slice).mean("time")
     return cloud.values.astype(float)
+
+
+def _layer_mass_thickness(delp: np.ndarray, air_density: np.ndarray) -> np.ndarray:
+    """Effective model-layer thickness DELP / (g * AIRDENS), in metres.
+
+    Extinction is mixing ratio * AIRDENS * mass extinction efficiency, so
+    extinction times this thickness is mixing ratio * efficiency * DELP / g:
+    the layer's aerosol mass per unit area times its efficiency, as in
+    MERRA-2's own AOD. The hydrostatic R_d * T / g * DELP / PL used before
+    treated the air as dry while AIRDENS includes water vapour, so layer AOD
+    ran low by about T / Tv: median column AOD 0.2-0.7% low, up to 2.6% in
+    single columns. Non-positive or non-finite inputs give non-finite or
+    non-positive thicknesses, which callers treat as invalid.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.asarray(delp, dtype=float) / (
+            _STANDARD_GRAVITY * np.asarray(air_density, dtype=float)
+        )
 
 
 def _tropospheric_fraction(
@@ -1462,7 +1475,7 @@ def _conservative_grid_profile(
 ) -> np.ndarray:
     """Map layer extinction (levels, ...) to ``grid`` conserving AOD.
 
-    Each layer's AOD (extinction * hydrostatic thickness) is spread uniformly
+    Each layer's AOD (extinction * mass-path thickness) is spread uniformly
     between the midpoints of its neighbours' heights, starting at the surface,
     and the cumulative AOD is cut at the tropopause height. With
     ``tropospheric_fraction`` and ``tropopause_altitude_m`` from
@@ -2088,12 +2101,8 @@ def _column_spectrum(
         float(_geopotential_to_geometric_height(surface_geopotential_height, latitude))
         + geoid_offset
     )
-    layer_thickness = (
-        _GAS_CONSTANT_DRY_AIR
-        * meteorology_column.T.values.astype(float)
-        / _STANDARD_GRAVITY
-        * aerosol_column.DELP.values.astype(float)
-        / pressure
+    layer_thickness = _layer_mass_thickness(
+        aerosol_column.DELP.values, aerosol_column.AIRDENS.values
     )
     _, tropopause_height = _tropospheric_fraction(
         height, pressure, tropopause_pressure, surface_height
@@ -2517,8 +2526,6 @@ def _process_month(
                             aer_part, efficiency_profiles, wavelengths_nm
                         )
                         model_pressure = met_part.PL.values.astype(float)
-                        temperature = met_part.T.values.astype(float)
-                        delp = aer_part.DELP.values.astype(float)
                         latitude = aer_part.lat.values.astype(float)
                         longitude = aer_part.lon.values.astype(float)
                         geoid_offset = _interpolate_geoid_undulation(
@@ -2538,14 +2545,9 @@ def _process_month(
                             )
                             + geoid_offset
                         )
-                        with np.errstate(divide="ignore", invalid="ignore"):
-                            layer_thickness = (
-                                _GAS_CONSTANT_DRY_AIR
-                                * temperature
-                                / _STANDARD_GRAVITY
-                                * delp
-                                / model_pressure
-                            )
+                        layer_thickness = _layer_mass_thickness(
+                            aer_part.DELP.values, aer_part.AIRDENS.values
+                        )
                         masks = _subset_masks(
                             aer_part.LWI.values,
                             _cloud_fraction_at(radiation, timestamp, lat_slice),
@@ -3066,11 +3068,14 @@ def build_catalogue(
                 "offset by EGM2008 geoid undulation above the WGS84 ellipsoid"
             ),
             "aod_definition": (
-                "Tropospheric AOD: sum(extinction * hydrostatic layer thickness) "
+                "Tropospheric AOD: sum(extinction * mass-path layer thickness) "
                 "over model layers, counting only the part of the layer containing "
                 "the tropopause (TROPPB interpolated to height) that lies below it"
             ),
-            "layer_thickness_definition": "287.05 * T / 9.80665 * DELP / PL",
+            "layer_thickness_definition": (
+                "DELP / (9.80665 * AIRDENS), so extinction * thickness = mixing "
+                "ratio * mass extinction efficiency * DELP / g"
+            ),
             "reference_wavelength_nm": 550.0,
             "loading_percentile_method": (
                 "Separately for each aerosol type: percentiles of the type's "

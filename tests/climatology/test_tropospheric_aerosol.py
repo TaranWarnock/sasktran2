@@ -1727,13 +1727,9 @@ def test_smoke_test_reads_and_processes_one_column(
     edges = np.concatenate(
         ([0.0], 0.5 * (height[1:] + height[:-1]), [1.5 * height[-1] - 0.5 * height[-2]])
     )
-    thickness = (
-        build._GAS_CONSTANT_DRY_AIR
-        * 280.0
-        / build._STANDARD_GRAVITY
-        * 10000.0
-        / np.array([90000.0, 50000.0, 10000.0])
-    )
+    # Mass-path thickness DELP / (g * AIRDENS): the fake granules hold
+    # DELP = 10000 Pa and AIRDENS = 1 kg m-3 in every layer.
+    thickness = np.full(3, 10000.0 / build._STANDARD_GRAVITY)
     native = build.calculate_extinction(
         aerosol.isel(time=0, lat=0, lon=0), efficiencies, wavelengths_nm
     )
@@ -2707,6 +2703,45 @@ def test_month_checkpoint_restores_reservoir_and_skips_completed_days(
         assert stager._executor._shutdown
     else:
         assert stager is None
+
+
+def test_layer_aod_is_the_aerosol_mass_path_times_efficiency():
+    # Extinction carries AIRDENS, and the mass-path thickness divides it out,
+    # so layer AOD is mixing ratio * efficiency * DELP / g for any air density
+    # and needs no temperature. The dry-air hydrostatic thickness used before
+    # left a factor of about T / Tv.
+    rh_grid = np.array([0.0, 0.5, 1.0])
+    efficiencies = {
+        "SO4": (rh_grid, np.array([[4000.0], [6000.0], [9000.0]])),
+    }
+    wavelengths_nm = np.array([550.0])
+    mixing_ratio = np.array([2e-9, 1e-9, 5e-10])
+    humidity = np.array([0.25, 0.5, 0.75])
+    delp = np.array([5000.0, 3000.0, 1000.0])
+    expected = (
+        mixing_ratio
+        * np.interp(humidity, rh_grid, efficiencies["SO4"][1][:, 0])
+        * delp
+        / build._STANDARD_GRAVITY
+    )
+    for air_density in (np.array([1.2, 0.7, 0.3]), np.array([1.1, 0.9, 0.2])):
+        aerosol = xr.Dataset(
+            {
+                "AIRDENS": ("lev", air_density),
+                "RH": ("lev", humidity),
+                "SO4": ("lev", mixing_ratio),
+            }
+        )
+        extinction = build.calculate_extinction(aerosol, efficiencies, wavelengths_nm)
+        layer_aod = extinction * build._layer_mass_thickness(delp, air_density)
+        assert_allclose(layer_aod, expected, rtol=1e-12)
+    # Non-physical inputs give thicknesses that callers treat as invalid.
+    thickness = build._layer_mass_thickness(
+        np.array([1000.0, np.nan, 1000.0]), np.array([0.0, 1.0, -1.0])
+    )
+    assert not np.isfinite(thickness[0])
+    assert np.isnan(thickness[1])
+    assert thickness[2] < 0
 
 
 @pytest.mark.parametrize("stage_daily", [True, False])
