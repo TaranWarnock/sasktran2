@@ -373,6 +373,59 @@ def test_smoothing_keeps_aod_and_stays_in_the_troposphere(
     assert np.ptp(extinction[inside]) < np.ptp(raw.extinction_per_m.values[inside])
 
 
+@pytest.mark.parametrize("tropopause", [11800.0, 11950.0, 12300.0])
+def test_smoothing_keeps_the_aod_when_the_tropopause_is_inside_a_cell(
+    offgrid_catalogue, tmp_path, tropopause
+):
+    # The builder stores aerosol above the tropopause, and the tropopause
+    # usually falls partway through a catalogue cell. Smoothing must move only
+    # the part of that cell below the tropopause, not aerosol from above it.
+    offgrid_catalogue["tropopause_altitude_m"][:] = tropopause
+    path = tmp_path / "midcell.nc"
+    offgrid_catalogue.to_netcdf(path)
+    options = {"aerosol_type": _TYPE, "month": 4, "path": path}
+    for altitudes in (None, np.arange(0.0, 21001.0, 100.0)):
+        for wavelength in offgrid_catalogue.wavelength_nm.values:
+            raw = aerosol.profile(
+                "tropical_typical",
+                wavelength_nm=wavelength,
+                altitudes_m=altitudes,
+                **options,
+            )
+            smooth = aerosol.profile(
+                "tropical_typical",
+                wavelength_nm=wavelength,
+                altitudes_m=altitudes,
+                smoothing_fwhm_m=3000.0,
+                **options,
+            )
+            assert_allclose(float(smooth.aod), float(raw.aod), rtol=1e-12)
+            assert_allclose(
+                float(smooth.tropospheric_aod), float(raw.tropospheric_aod), rtol=1e-12
+            )
+            above = smooth.altitude_m.values > tropopause
+            assert not smooth.extinction_per_m.values[above].any()
+
+
+def test_cutting_inside_a_cell_keeps_the_catalogue_aod_below_the_tropopause(
+    offgrid_catalogue, tmp_path
+):
+    # Unsmoothed, the cut keeps the AOD below the tropopause on any grid, and
+    # equals the uncut profile's tropospheric AOD.
+    offgrid_catalogue["tropopause_altitude_m"][:] = 11800.0
+    path = tmp_path / "midcell.nc"
+    offgrid_catalogue.to_netcdf(path)
+    options = {"aerosol_type": _TYPE, "month": 4, "path": path}
+    uncut = aerosol.profile("tropical_typical", cut_at_tropopause=False, **options)
+    for spacing in (37.0, 250.0, 700.0):
+        cut = aerosol.profile(
+            "tropical_typical",
+            altitudes_m=np.arange(0.0, 21001.0, spacing),
+            **options,
+        )
+        assert_allclose(float(cut.aod), float(uncut.tropospheric_aod), rtol=1e-12)
+
+
 def test_smoothing_keeps_species_summing_to_the_total(offgrid_catalogue):
     case = _case(offgrid_catalogue)
     smooth = aerosol._smooth(case, 3000.0, 11500.0)
@@ -2262,6 +2315,43 @@ def test_reservoir_column_mask_restricts_candidates():
             np.array([160]),
             column_mask=np.ones((2, nlon), dtype=bool),
         )
+
+
+def test_columns_dropped_as_non_finite_are_not_counted(monkeypatch):
+    nlon = 40
+    shape = (2, 1, nlon)
+    species_extinction = np.zeros((len(build._COMPONENTS), *shape))
+    species_extinction[list(build._COMPONENTS).index("SO4")] = 1e-6
+    height = np.broadcast_to(np.array([1000.0, 3000.0])[:, None, None], shape)
+    pressure = np.broadcast_to(np.array([90000.0, 30000.0])[:, None, None], shape)
+    layer = np.broadcast_to(np.array([1000.0, 1000.0])[:, None, None], shape)
+    columns = build._BandColumns(
+        species_extinction,
+        height,
+        pressure,
+        layer,
+        np.full((1, nlon), 60000.0),
+        np.zeros((1, nlon)),
+        np.array([10.0]),
+        np.arange(nlon, dtype=float),
+        np.datetime64("2026-01-01T00:00"),
+        0,
+        np.array([160]),
+    )
+    profile = columns.type_profile
+
+    def broken_profile(flat_index, column_types):
+        result = profile(flat_index, column_types)
+        return np.full_like(result, np.nan) if flat_index % 4 == 0 else result
+
+    monkeypatch.setattr(columns, "type_profile", broken_profile)
+    reservoir = build._WeightedReservoir(1000, np.random.default_rng(5))
+    reservoir.offer(columns)
+    # Every column is valid on its inputs, but a quarter give non-finite
+    # profiles; they are neither kept nor counted as candidates.
+    assert reservoir.aod.size == 30
+    assert reservoir.valid_candidates == 30
+    assert np.all(reservoir.longitude_index % 4 != 0)
 
 
 def test_shared_band_columns_match_separate_adds(monkeypatch):
